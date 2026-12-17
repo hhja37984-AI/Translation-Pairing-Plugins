@@ -1,7 +1,7 @@
 //@name 원문 번역문 병기 플러그인
-//@display-name ✌️💬 병기 방식 선택 플러그인 v1.4.0
+//@display-name ✌️💬 병기 방식 선택 플러그인 v1.4.1
 //@api 3.0
-//@version 1.4.0
+//@version 1.4.1
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/Translation-Pairing-Plugins/refs/heads/test/Plugins/Choosing_pairings.js
 
 (() => {
@@ -21,7 +21,10 @@
   const expandedGlossaryIds = new Set();
   const RULE_STORAGE_KEY = 'bilingual_translation_rules_v1';
   const CONFIG_STORAGE_KEY = 'bilingual_translation_config_v1';
-  const pendingSources = [];
+  const pendingSources = new Map();
+  const completedSources = new Map();
+  let nextTranslationId = 1;
+  const pairingStats = { matched: 0, missing: 0, mismatch: 0 };
   let pendingSourceGeneration = 0;
   let pendingSourceNotice = '';
   let pendingSourceNoticeTimer = null;
@@ -29,18 +32,23 @@
 
   function syncPendingSourcesButton() {
     if (pendingSourceClearSnapshot &&
-        (pendingSourceClearSnapshot.length !== pendingSources.length ||
-         pendingSourceClearSnapshot.some((source, index) => source !== pendingSources[index]))) {
+        (pendingSourceClearSnapshot.length !== pendingSources.size ||
+         pendingSourceClearSnapshot.some(([id, source]) => pendingSources.get(id) !== source))) {
       pendingSourceClearSnapshot = null;
       pendingSourceNotice = '';
       if (pendingSourceNoticeTimer) clearTimeout(pendingSourceNoticeTimer);
       pendingSourceNoticeTimer = null;
     }
     if (typeof document === 'undefined') return;
+    const stats = document.getElementById('bt-pairing-stats');
+    if (stats) {
+      const total = pairingStats.matched + pairingStats.missing + pairingStats.mismatch;
+      stats.textContent = `세션 통계 · 일치 ${pairingStats.matched} · 누락 ${pairingStats.missing} · 불일치 ${pairingStats.mismatch} · 대기 ${pendingSources.size} · 일치율 ${total ? (100 * pairingStats.matched / total).toFixed(1) : 0}%`;
+    }
     const button = document.getElementById('bt-clear-sources');
     if (!button) return;
-    button.disabled = pendingSources.length === 0;
-    setButtonLabel(button, `수집한 원문 (${pendingSources.length}개) 비우기`);
+    button.disabled = pendingSources.size === 0;
+    setButtonLabel(button, `수집한 원문 (${pendingSources.size}개) 비우기`);
     setButtonNotice(button, pendingSourceNotice);
   }
 
@@ -68,52 +76,43 @@
   }
 
   function clearPendingSources() {
-    const count = pendingSources.length;
-    pendingSources.length = 0;
+    const count = pendingSources.size;
+    pendingSources.clear();
+    completedSources.clear();
     pendingSourceGeneration += 1;
     syncPendingSourcesButton();
     return count;
   }
-  const RETRY_GUARD_MARKER = '<!-- start -->';
-
-  function findRetryGuard(messages) {
-    if (!Array.isArray(messages)) return null;
-    const system = messages.find(message =>
-      String(message?.role ?? '').toLowerCase() === 'system'
-    );
-    return getMessageContent(system).trimStart().startsWith(RETRY_GUARD_MARKER)
-      ? RETRY_GUARD_MARKER : null;
-  }
-
-  function capturePendingSource(messages, pending, config) {
-    if (pending.generation !== pendingSourceGeneration) return messages;
-    if (!config.retryGuardEnabled) {
-      pendingSources.push(pending);
-      syncPendingSourcesButton();
-      return messages;
-    }
+  function capturePendingSource(messages, pending) {
+    if (pending.generation !== pendingSourceGeneration || !pending.source) return messages;
+    const id = nextTranslationId++;
+    const header = `[[Translation ${id}]]`;
     const result = messages.slice();
-    const index = result.findIndex(message =>
-      String(message?.role ?? '').toLowerCase() === 'system'
-    );
-    if (index < 0) {
-      result.unshift({ role: 'system', content: RETRY_GUARD_MARKER });
-    } else {
-      const original = result[index];
-      const content = Array.isArray(original.content)
-        ? [{ type: 'text', text: RETRY_GUARD_MARKER + '\n\n' }, ...original.content]
-        : RETRY_GUARD_MARKER + '\n\n' + String(original.content ?? '');
-      result[index] = { ...original, content };
-    }
-    pending.retryGuardMarker = RETRY_GUARD_MARKER;
-    pendingSources.push(pending);
-    syncPendingSourcesButton();
+    const message = result[pending.messageIndex];
+    const content = getMessageContent(message);
+    const raw = content.slice(pending.sourceStart);
+    let offset = pending.sourceStart + raw.length - raw.trimStart().length;
+    let nextContent;
+    if (Array.isArray(message.content)) {
+      let inserted = false;
+      nextContent = message.content.map(part => {
+        const value = typeof part === 'string' ? part : part?.text;
+        if (typeof value !== 'string' || inserted) return part;
+        if (offset > value.length) { offset -= value.length; return part; }
+        inserted = true;
+        const updated = value.slice(0, offset) + header + '\n' + value.slice(offset);
+        return typeof part === 'string' ? updated : { ...part, text: updated };
+      });
+    } else nextContent = content.slice(0, offset) + header + '\n' + content.slice(offset);
+    result[pending.messageIndex] = { ...message, content: nextContent };
+    rememberPending(id, pending);
     return result;
   }
 
-  function stripRetryGuardFromResponse(content) {
-    if (typeof content !== 'string') return content;
-    return content.split(RETRY_GUARD_MARKER).join('');
+  function rememberPending(id, pending) {
+    pendingSources.set(id, pending);
+    while (pendingSources.size > 100) pendingSources.delete(pendingSources.keys().next().value);
+    syncPendingSourcesButton();
   }
 
   let latestOutputHint = null;
@@ -215,7 +214,6 @@
       translation_context_user_label: "[User]",
       translation_context_character_label: "[Assistant]",
       keep_reasoning_blocks: '0',
-      retry_guard_enabled: '0',
       use_source_span: '1',
       source_color: '#b6997c',
       source_extra_style: '',
@@ -845,7 +843,6 @@
     const ruleState = await loadRuleState();
 
     const debug = getInt('debug', 0) !== 0;
-    const retryGuardEnabled = getInt('retry_guard_enabled', 0) !== 0;
 
     return {
       pluginEnabled,
@@ -872,7 +869,6 @@
       translationContextUserLabel,
       translationContextCharacterLabel,
       keepReasoningBlocks,
-      retryGuardEnabled,
       translationStripPatterns,
       translationRules: ruleState.translationRules,
       uiExcludeRules: ruleState.excludeRules,
@@ -1673,12 +1669,6 @@
       },
       { divider: '기타' },
       {
-        key: 'retry_guard_enabled',
-        type: 'checkbox',
-        label: '재시도 중복 방지',
-        description: '요청에 식별 문구를 넣어 재시도 시 원문 수집과 이전 메시지·어휘집 주입의 반복을 방지합니다.',
-      },
-      {
         key: 'keep_reasoning_blocks',
         type: 'checkbox',
         label: '번역 응답의 생각의 사슬(<Thoughts>) 유지',
@@ -1920,11 +1910,11 @@
     clearSources.style.marginBottom = '8px';
     clearSources.title = '번역이 끝나거나 중단된 뒤 사용하세요. 병기 대기 중인 원문을 모두 비웁니다.';
     clearSources.addEventListener('click', () => {
-      if (pendingSources.length === 0) return;
+      if (pendingSources.size === 0) return;
       if (pendingSourceNoticeTimer) clearTimeout(pendingSourceNoticeTimer);
       if (!pendingSourceClearSnapshot) {
-        pendingSourceClearSnapshot = pendingSources.slice();
-        pendingSourceNotice = `한 번 더 누르면 수집한 원문 (${pendingSources.length}개)를 비웁니다`;
+        pendingSourceClearSnapshot = [...pendingSources];
+        pendingSourceNotice = `한 번 더 누르면 수집한 원문 (${pendingSources.size}개)를 비웁니다`;
         pendingSourceNoticeTimer = setTimeout(() => {
           pendingSourceClearSnapshot = null;
           pendingSourceNoticeTimer = null;
@@ -1948,7 +1938,9 @@
     announcement.className = 'bt-live-status';
     announcement.setAttribute('role', 'status');
     announcement.setAttribute('aria-live', 'polite');
-    footer.append(status, clearSources, save, announcement);
+    const stats = document.createElement('div');
+    stats.id = 'bt-pairing-stats';
+    footer.append(status, stats, clearSources, save, announcement);
 
     const scroll = document.createElement('div');
     scroll.className = 'bt-settings-scroll';
@@ -4012,27 +4004,25 @@
     const generation = pendingSourceGeneration;
     const config = await getConfig();
     if (generation !== pendingSourceGeneration) return messages;
-    if (config.pluginEnabled && config.retryGuardEnabled && findRetryGuard(messages)) {
-      log(config, 'retry guard: already processed request; skipping repeated capture and injection.');
-      return messages;
-    }
-    if (!config.pluginEnabled) {
-      pendingSources.push({ disabled: true, generation, capturedAt: Date.now() });
-      syncPendingSourcesButton();
-      return messages;
+    if (!config.pluginEnabled) return messages;
+    const extracted = extractSource(messages, config);
+    const source = extracted.source;
+    const retry = source.match(/^\[\[Translation (\d+)\]\]\r?\n/);
+    if (retry) {
+      const id = Number(retry[1]);
+      const previous = pendingSources.get(id) ?? completedSources.get(id);
+      if (previous && source.slice(retry[0].length) === previous.dialogueSource) {
+        if (completedSources.delete(id)) rememberPending(id, previous);
+        return messages;
+      }
     }
     if (glossarySaveTimer) await persistGlossaryStateNow(memoryGlossaryState);
     await glossarySaveChain;
     const glossary = await loadGlossaryState();
     if (generation !== pendingSourceGeneration) return messages;
     if (!config.enabled && !config.translationContextEnabled && !config.protectRules.some(rule => rule.input) && !glossary.entries.some(entry => entry.enabled && entry.input && entry.guide.trim())) {
-      pendingSources.push({ disabled: true, generation, capturedAt: Date.now() });
-      syncPendingSourcesButton();
       return messages;
     }
-    const extracted = extractSource(messages, config);
-    const source = extracted.source;
-
     const pending = {
       ...extracted,
       generation,
@@ -4055,10 +4045,10 @@
         ? 'Copy each numbered placeholder (such as [[P1]]) into the translation exactly as written, once, at the corresponding position.'
         : '',
     ].filter(Boolean).join('\n\n');
+    requestMessages = capturePendingSource(requestMessages, pending);
+    const headerGuidance = source ? 'Copy the [[Translation N]] header from the source verbatim as the first line of your response. Keep its actual number.' : '';
     if (!source || !config.translationContextEnabled) {
-      return capturePendingSource(
-        appendGlossaryGuidance(requestMessages, guidance), pending, config
-      );
+      return appendGlossaryGuidance(requestMessages, [guidance, headerGuidance].filter(Boolean).join('\n\n'));
     }
 
     try {
@@ -4094,25 +4084,37 @@
       );
     }
 
-    return capturePendingSource(
-      appendGlossaryGuidance(requestMessages, guidance), pending, config
-    );
+    return appendGlossaryGuidance(requestMessages, [guidance, headerGuidance].filter(Boolean).join('\n\n'));
   };
 
   const afterRequestHandler = async (content, type) => {
     if (type !== 'translate') return content;
 
-    const pending = pendingSources.shift();
-    syncPendingSourcesButton();
-    const generation = pendingSourceGeneration;
     const config = await getConfig();
-    if (pending?.retryGuardMarker || (config.pluginEnabled && config.retryGuardEnabled)) {
-      content = stripRetryGuardFromResponse(content);
+    if (!config.pluginEnabled) return content;
+    const text = String(content ?? '');
+    const all = [...text.matchAll(/\[\[\s*translation[ \t]+(\d+)\s*\]\]/gi)];
+    const leading = text.match(/^(?:\s*<Thoughts\b[^>]*>[\s\S]*?<\/Thoughts\s*>)*\s*\[\[\s*translation[ \t]+(\d+)\s*\]\][ \t]*(?:\r?\n|$)/i);
+    const cleaned = text.replace(/\[\[\s*translation[ \t]+\d+\s*\]\][ \t]*(?:\r?\n)?/gi, '');
+    if (!leading || all.length !== 1 || !text.slice(leading[0].length).trim()) {
+      pairingStats[all.length ? 'mismatch' : 'missing']++;
+      syncPendingSourcesButton();
+      return cleaned;
     }
-
-    if (generation !== pendingSourceGeneration || pending?.disabled || !config.pluginEnabled || !config.enabled) {
-      return restoreSourceMatches(content, pending?.originals);
+    const id = Number(leading[1]);
+    const pending = pendingSources.get(id);
+    if (!pending) {
+      pairingStats.mismatch++;
+      syncPendingSourcesButton();
+      return cleaned;
     }
+    pendingSources.delete(id);
+    completedSources.set(id, pending);
+    while (completedSources.size > 20) completedSources.delete(completedSources.keys().next().value);
+    pairingStats.matched++;
+    syncPendingSourcesButton();
+    content = cleaned;
+    if (!config.enabled) return restoreSourceMatches(content, pending.originals);
 
     if (!pending?.source) {
       warn(config, 'no captured source; returning translation unchanged.');
@@ -4168,7 +4170,7 @@
       );
 
       const config = await getConfig();
-      log(config, 'Versa v1.4.0 loaded.');
+      log(config, 'Versa v1.4.1 loaded.');
     } catch (error) {
       console.error(
         `[Versa] initialization failed: ${error?.message ?? error}`
