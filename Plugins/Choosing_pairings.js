@@ -24,7 +24,6 @@
   const pendingSources = new Map();
   const completedSources = new Map();
   let nextTranslationId = 1;
-  const pairingStats = { matched: 0, missing: 0, mismatch: 0 };
   let pendingSourceGeneration = 0;
   let pendingSourceNotice = '';
   let pendingSourceNoticeTimer = null;
@@ -40,11 +39,6 @@
       pendingSourceNoticeTimer = null;
     }
     if (typeof document === 'undefined') return;
-    const stats = document.getElementById('bt-pairing-stats');
-    if (stats) {
-      const total = pairingStats.matched + pairingStats.missing + pairingStats.mismatch;
-      stats.textContent = `세션 통계 · 일치 ${pairingStats.matched} · 누락 ${pairingStats.missing} · 불일치 ${pairingStats.mismatch} · 대기 ${pendingSources.size} · 일치율 ${total ? (100 * pairingStats.matched / total).toFixed(1) : 0}%`;
-    }
     const button = document.getElementById('bt-clear-sources');
     if (!button) return;
     button.disabled = pendingSources.size === 0;
@@ -1938,9 +1932,7 @@
     announcement.className = 'bt-live-status';
     announcement.setAttribute('role', 'status');
     announcement.setAttribute('aria-live', 'polite');
-    const stats = document.createElement('div');
-    stats.id = 'bt-pairing-stats';
-    footer.append(status, stats, clearSources, save, announcement);
+    footer.append(status, clearSources, save, announcement);
 
     const scroll = document.createElement('div');
     scroll.className = 'bt-settings-scroll';
@@ -4097,21 +4089,16 @@
     const leading = text.match(/^(?:\s*<Thoughts\b[^>]*>[\s\S]*?<\/Thoughts\s*>)*\s*\[\[\s*translation[ \t]+(\d+)\s*\]\][ \t]*(?:\r?\n|$)/i);
     const cleaned = text.replace(/\[\[\s*translation[ \t]+\d+\s*\]\][ \t]*(?:\r?\n)?/gi, '');
     if (!leading || all.length !== 1 || !text.slice(leading[0].length).trim()) {
-      pairingStats[all.length ? 'mismatch' : 'missing']++;
-      syncPendingSourcesButton();
       return cleaned;
     }
     const id = Number(leading[1]);
     const pending = pendingSources.get(id);
     if (!pending) {
-      pairingStats.mismatch++;
-      syncPendingSourcesButton();
       return cleaned;
     }
     pendingSources.delete(id);
     completedSources.set(id, pending);
     while (completedSources.size > 20) completedSources.delete(completedSources.keys().next().value);
-    pairingStats.matched++;
     syncPendingSourcesButton();
     content = cleaned;
     if (!config.enabled) return restoreSourceMatches(content, pending.originals);
